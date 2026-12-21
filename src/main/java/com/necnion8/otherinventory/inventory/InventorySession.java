@@ -43,6 +43,8 @@ public final class InventorySession {
     private final Set<Integer> lockedSlots = new HashSet<>();
     /** 読み込んだアイテムの元データ (全体スロット番号 → 元データと読み込み時のアイテム) */
     private final Map<Integer, Original> originals = new HashMap<>();
+    /** 元アイテムの種類別索引 (種類 → 全体スロット番号)。移動したアイテムを探す際の比較回数を減らす */
+    private final Map<org.bukkit.Material, List<Integer>> originalsByType = new HashMap<>();
     /**
      * サーバー ID の付与が不要と確認済みのアイテム (全体スロット番号 → 確認時のアイテム)。
      * 同じアイテムのままであれば、クリックのたびに NBT を変換し直さないためのキャッシュ。
@@ -57,6 +59,11 @@ public final class InventorySession {
     private Map<Integer, StoredItem> lastSaved;
     /** 保存に失敗したことがあるか (次回は変更が無くても保存する) */
     private volatile boolean saveFailed;
+    /**
+     * 現在データベースに保存されていることが確定している内容 (差分保存の基準)。
+     * DB スレッドからのみ読み書きする。不明な場合は null (次回は全スロットを書き直す)。
+     */
+    private volatile Map<Integer, StoredItem> confirmedOnDatabase;
     private boolean closed;
 
     public InventorySession(UUID owner, String ownerName, PageLayout layout, Map<Integer, StoredItem> stored,
@@ -70,6 +77,18 @@ public final class InventorySession {
     }
 
     public InventorySession(UUID owner, String ownerName, PageLayout layout, Map<Integer, StoredItem> stored,
+                            GuiItems guiItems, String title, String titlePaged,
+                            String readonlyTitle, String readonlyTitlePaged, String serverId, Logger logger) {
+        this(owner, ownerName, layout, stored, null, guiItems, title, titlePaged,
+                readonlyTitle, readonlyTitlePaged, serverId, logger);
+    }
+
+    /**
+     * @param predecoded DB スレッドで事前に復元したアイテム (全体スロット番号 → アイテム。値が null は読み込めないアイテム)。
+     *                   含まれないスロットはここで復元する。事前復元しない場合は null
+     */
+    public InventorySession(UUID owner, String ownerName, PageLayout layout, Map<Integer, StoredItem> stored,
+                            Map<Integer, ItemStack> predecoded,
                             GuiItems guiItems, String title, String titlePaged,
                             String readonlyTitle, String readonlyTitlePaged, String serverId, Logger logger) {
         this.owner = owner;
@@ -93,7 +112,9 @@ public final class InventorySession {
                 int global = layout.globalSlot(page, local);
                 StoredItem data = stored.get(global);
                 if (data == null) continue;
-                ItemStack item = ItemCodec.decode(data, logger);
+                ItemStack item = predecoded != null && predecoded.containsKey(global)
+                        ? predecoded.get(global)
+                        : ItemCodec.decode(data, logger);
                 if (item == null) {
                     unreadable.put(global, data);
                     lockedSlots.add(global);
@@ -101,12 +122,23 @@ public final class InventorySession {
                 } else {
                     inventory.setItem(local, item);
                     ItemStack placed = inventory.getItem(local);
-                    originals.put(global, new Original(data, (placed != null ? placed : item).clone()));
+                    ItemStack loaded = (placed != null ? placed : item).clone();
+                    originals.put(global, new Original(data, loaded));
+                    originalsByType.computeIfAbsent(loaded.getType(), k -> new ArrayList<>()).add(global);
                 }
             }
 
             populateDecorations(inventory, page);
         }
+
+        // 読み込んだ内容がそのままデータベースの内容 (差分保存の基準)
+        Map<Integer, StoredItem> confirmed = new HashMap<>();
+        for (Map.Entry<Integer, StoredItem> entry : stored.entrySet()) {
+            if (entry.getKey() >= 0 && entry.getKey() < layout.totalSlots()) {
+                confirmed.put(entry.getKey(), entry.getValue());
+            }
+        }
+        this.confirmedOnDatabase = Collections.unmodifiableMap(confirmed);
 
         // 読み込み直後の内容を基準にする (変更が無ければ保存しない)
         this.lastSaved = snapshot().items();
@@ -181,16 +213,28 @@ public final class InventorySession {
 
     /**
      * 編集用ページの内容を閲覧専用ページへ反映する (同一サーバー内で同時閲覧中の場合用)。
+     * 閲覧専用で開かれているページのみを対象にする (開かれていないページは開く時に反映する)。
      */
     public void syncReadonlyPages() {
         if (readonlyPages == null) return;
         for (int page = 0; page < pages.size(); page++) {
-            Inventory source = pages.get(page);
-            Inventory target = readonlyPages.get(page);
-            int storage = layout.storageCount(page);
-            for (int local = 0; local < storage; local++) {
-                ItemStack item = source.getItem(local);
-                target.setItem(local, item != null ? item.clone() : null);
+            if (!readonlyPages.get(page).getViewers().isEmpty()) {
+                syncReadonlyPage(page);
+            }
+        }
+    }
+
+    private void syncReadonlyPage(int page) {
+        Inventory source = pages.get(page);
+        Inventory target = readonlyPages.get(page);
+        int storage = layout.storageCount(page);
+        for (int local = 0; local < storage; local++) {
+            ItemStack item = source.getItem(local);
+            ItemStack current = target.getItem(local);
+            if (ItemCodec.isEmpty(item)) {
+                if (!ItemCodec.isEmpty(current)) target.setItem(local, null);
+            } else if (current == null || current.getAmount() != item.getAmount() || !current.isSimilar(item)) {
+                target.setItem(local, item.clone());
             }
         }
     }
@@ -223,6 +267,20 @@ public final class InventorySession {
         this.saveFailed = true;
     }
 
+    /**
+     * 現在データベースに保存されていることが確定している内容 (DB スレッド専用。不明な場合は null)
+     */
+    public Map<Integer, StoredItem> confirmedOnDatabase() {
+        return confirmedOnDatabase;
+    }
+
+    /**
+     * データベースの内容が確定した (保存成功) または不明になった (保存失敗: null) ことを記録する (DB スレッド専用)
+     */
+    public void setConfirmedOnDatabase(Map<Integer, StoredItem> items) {
+        this.confirmedOnDatabase = items;
+    }
+
     public Inventory page(int page) {
         return page(page, true);
     }
@@ -237,7 +295,12 @@ public final class InventorySession {
     }
 
     public void openFor(Player player, int page, boolean editable) {
-        player.openInventory(page(page, editable));
+        Inventory inventory = page(page, editable);
+        if (!editable) {
+            // 閲覧専用ページは開かれている間のみ同期しているため、開く前に最新の内容を反映する
+            syncReadonlyPage(((OIHolder) inventory.getHolder()).page());
+        }
+        player.openInventory(inventory);
     }
 
     public boolean isControlSlot(int page, int slot) {
@@ -283,9 +346,19 @@ public final class InventorySession {
      * 読み込み時から既に存在していたアイテム (他サーバーで投入されたアイテム等) のサーバー ID は変更しない。
      */
     public void tagPlacedItems() {
+        tagPlacedItems(false);
+    }
+
+    /**
+     * @param viewedOnly true の場合、誰かが開いている (編集用) ページのみを対象にする。
+     *                   クリック操作で内容が変わるのは開かれているページだけのため、操作時の負荷を抑えられる。
+     *                   保存時は取りこぼしが無いよう false で全ページを対象にすること。
+     */
+    public void tagPlacedItems(boolean viewedOnly) {
         if (serverId == null || serverId.isEmpty()) return;
         for (int page = 0; page < pages.size(); page++) {
             Inventory inventory = pages.get(page);
+            if (viewedOnly && inventory.getViewers().isEmpty()) continue;
             int storage = layout.storageCount(page);
             for (int local = 0; local < storage; local++) {
                 int global = layout.globalSlot(page, local);
@@ -322,7 +395,10 @@ public final class InventorySession {
         if (same != null && same.loaded.isSimilar(item)) {
             return true;
         }
-        for (Original orig : originals.values()) {
+        List<Integer> candidates = originalsByType.get(item.getType());
+        if (candidates == null) return false;
+        for (Integer slot : candidates) {
+            Original orig = originals.get(slot);
             if (orig.preserve && orig.loaded.isSimilar(item)) {
                 return true;
             }
@@ -401,11 +477,14 @@ public final class InventorySession {
             used.add(global);
             return same.stored;
         }
-        // 別スロットへ移動しただけのアイテム
-        for (Map.Entry<Integer, Original> entry : originals.entrySet()) {
-            if (!used.contains(entry.getKey()) && entry.getValue().matches(item)) {
-                used.add(entry.getKey());
-                return entry.getValue().stored;
+        // 別スロットへ移動しただけのアイテム (同じ種類の元アイテムのみ比較する)
+        List<Integer> candidates = originalsByType.get(item.getType());
+        if (candidates == null) return null;
+        for (Integer slot : candidates) {
+            Original orig = originals.get(slot);
+            if (!used.contains(slot) && orig.matches(item)) {
+                used.add(slot);
+                return orig.stored;
             }
         }
         return null;
@@ -434,16 +513,20 @@ public final class InventorySession {
          * </ul>
          */
         private final boolean preserve;
+        /** 予備データが現行フォーマットか (読み込み時に一度だけ判定する) */
+        private final boolean currentFormat;
 
         Original(StoredItem stored, ItemStack loaded) {
             this.stored = stored;
             this.loaded = loaded;
+            // サーバー ID は DB から読んだバイト列から直接取得する (アイテムを再シリアライズしない)
             this.preserve = stored.dataVersion() > ItemCodec.currentDataVersion()
-                    || ItemCodec.getServerId(loaded) != null;
+                    || NbtCodec.extractServerId(stored.data()) != null;
+            this.currentFormat = NeutralItemFormat.isCurrentFormat(stored.fallback());
         }
 
         boolean matches(ItemStack item) {
-            return NeutralItemFormat.isCurrentFormat(stored.fallback())
+            return currentFormat
                     && loaded.getAmount() == item.getAmount()
                     && loaded.isSimilar(item);
         }

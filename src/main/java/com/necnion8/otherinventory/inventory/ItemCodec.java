@@ -57,6 +57,16 @@ public final class ItemCodec {
         return DATA_VERSION;
     }
 
+    /**
+     * {@link #decode(StoredItem, Logger)} をメインスレッド以外から呼び出せるか。
+     * <p>
+     * Paper 1.15+ の {@code ItemStack#deserializeBytes} はメインスレッド外でも使用できるため true。
+     * 1.12.2〜1.14 の NMS リフレクション実装 (DataConverter 等) はスレッド安全性が保証されないため false。
+     */
+    public static boolean supportsAsyncDecode() {
+        return BACKEND instanceof PaperBackend;
+    }
+
     public static boolean isEmpty(ItemStack item) {
         if (item == null || item.getAmount() <= 0) {
             return true;

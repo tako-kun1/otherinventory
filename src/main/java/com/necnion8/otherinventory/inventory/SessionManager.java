@@ -45,6 +45,11 @@ public final class SessionManager {
     private final OtherInventoryPlugin plugin;
     private final Logger logger;
     private final ExecutorService executor;
+    /**
+     * ハートビート専用のスレッド。保存処理 (再試行の待機を含む) の完了を待たずにロックを延長するため、
+     * 通常の DB 処理とは分けて実行する。ハートビートは他の処理と順序を揃える必要が無い。
+     */
+    private final ExecutorService heartbeatExecutor;
 
     /** 開いているセッション (メインスレッドのみ) */
     private final Map<UUID, InventorySession> sessions = new HashMap<>();
@@ -60,6 +65,11 @@ public final class SessionManager {
         this.logger = plugin.getLogger();
         this.executor = Executors.newSingleThreadExecutor(r -> {
             Thread thread = new Thread(r, "OtherInventory-DB");
+            thread.setDaemon(true);
+            return thread;
+        });
+        this.heartbeatExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "OtherInventory-Heartbeat");
             thread.setDaemon(true);
             return thread;
         });
@@ -98,7 +108,7 @@ public final class SessionManager {
         owners.addAll(loading.keySet());
         if (owners.isEmpty()) return;
         InventoryRepository repository = plugin.repository();
-        executor.execute(() -> {
+        heartbeatExecutor.execute(() -> {
             try {
                 Set<UUID> lost = repository.heartbeat(owners);
                 for (UUID owner : lost) {
@@ -233,8 +243,35 @@ public final class SessionManager {
                 return;
             }
 
-            runSync(() -> onLoaded(ownerId, ownerName, PageLayout.of(size, rowsPerPage), data));
+            // GZIP 展開・DataFixer によるアップグレード・予備データの解析は重いため、
+            // 対応環境 (Paper 1.15+) ではメインスレッドを止めないよう DB スレッドで済ませておく
+            Map<Integer, org.bukkit.inventory.ItemStack> predecoded = predecode(data, size);
+
+            runSync(() -> onLoaded(ownerId, ownerName, PageLayout.of(size, rowsPerPage), data, predecoded));
         });
+    }
+
+    /**
+     * メインスレッド以外でアイテムを復元できる環境であれば、事前に復元しておく (DB スレッド)。
+     *
+     * @return 全体スロット番号 → アイテム (null は読み込めないアイテム)。事前復元しない場合は null。
+     *         復元中に予期しない例外が発生したスロットは含めない (メインスレッドで改めて復元する)
+     */
+    private Map<Integer, org.bukkit.inventory.ItemStack> predecode(Map<Integer, StoredItem> data, int size) {
+        if (!ItemCodec.supportsAsyncDecode() || data.isEmpty()) {
+            return null;
+        }
+        Map<Integer, org.bukkit.inventory.ItemStack> result = new HashMap<>();
+        for (Map.Entry<Integer, StoredItem> entry : data.entrySet()) {
+            int slot = entry.getKey();
+            if (slot < 0 || slot >= size) continue;
+            try {
+                result.put(slot, ItemCodec.decode(entry.getValue(), logger));
+            } catch (Throwable t) {
+                logger.log(Level.FINE, "アイテムの事前復元に失敗したため、メインスレッドで復元します (slot=" + slot + ")", t);
+            }
+        }
+        return result;
     }
 
     private void onLockDenied(UUID ownerId, String ownerName, int attempt, String holder) {
@@ -260,7 +297,8 @@ public final class SessionManager {
         }
     }
 
-    private void onLoaded(UUID ownerId, String ownerName, PageLayout layout, Map<Integer, StoredItem> data) {
+    private void onLoaded(UUID ownerId, String ownerName, PageLayout layout, Map<Integer, StoredItem> data,
+                          Map<Integer, org.bukkit.inventory.ItemStack> predecoded) {
         PluginSettings settings = plugin.settings();
         PageLayout current = PageLayout.of(settings.inventorySize(), settings.rowsPerPage());
         if (layout.totalSlots() != current.totalSlots() || layout.slotsPerPage() != current.slotsPerPage()) {
@@ -270,7 +308,7 @@ public final class SessionManager {
         }
         List<WaitingViewer> viewers = takeWaitingViewers(ownerId);
 
-        InventorySession session = new InventorySession(ownerId, ownerName, layout, data,
+        InventorySession session = new InventorySession(ownerId, ownerName, layout, data, predecoded,
                 plugin.guiItems(), settings.title(), settings.titlePaged(),
                 settings.titleReadonly(), settings.titleReadonlyPaged(),
                 plugin.repository().serverId(), logger);
@@ -380,9 +418,12 @@ public final class SessionManager {
 
             for (int attempt = 1; attempt <= SAVE_ATTEMPTS; attempt++) {
                 try {
-                    repository.save(owner, size, snapshot.items(), release);
+                    // DB の内容が確定している場合は差分のみを書き込む (不明な場合は全スロットを書き直す)
+                    repository.save(owner, size, snapshot.items(), release, session.confirmedOnDatabase());
+                    session.setConfirmedOnDatabase(snapshot.items());
                     return;
                 } catch (LockLostException e) {
+                    session.setConfirmedOnDatabase(null);
                     logger.severe("排他ロック所有権の喪失により DB トランザクションをロールバックしました (playerUuid=" + owner
                             + ", currentHolder=" + (e.holder() != null ? e.holder() : "なし")
                             + ")。ロールバックされたスナップショットを failed-saves ディレクトリへローカル退避し、セッションを強制終了します。");
@@ -392,6 +433,8 @@ public final class SessionManager {
                     runSync(() -> onLockLost(session));
                     return;
                 } catch (Exception e) {
+                    // コミットの成否が不明な場合もあるため、次回 (再試行を含む) は全スロットを書き直す
+                    session.setConfirmedOnDatabase(null);
                     logger.log(Level.WARNING, "インベントリ DB 保存トランザクションに失敗しました (試行 "
                             + attempt + "/" + SAVE_ATTEMPTS + ", playerUuid=" + owner + ")", e);
                     if (attempt < SAVE_ATTEMPTS) {
@@ -526,6 +569,7 @@ public final class SessionManager {
     public void shutdown() {
         shuttingDown = true;
         stopTasks();
+        heartbeatExecutor.shutdownNow();
 
         for (InventorySession session : new ArrayList<>(sessions.values())) {
             if (session.isClosed()) continue;

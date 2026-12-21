@@ -164,6 +164,30 @@ public final class NbtCodec {
         }
     }
 
+    /**
+     * 直前に解析したバイト列と解析結果 (スレッドごとに 1 件)。
+     * アイテム 1 個の保存・読み込みでは同じバイト列からサーバー ID・カスタム NBT・属性などを続けて抽出するため、
+     * 毎回 GZIP 展開と解析を行わずに済むようにする。
+     */
+    private static final ThreadLocal<Object[]> LAST_PARSED = new ThreadLocal<>();
+
+    /**
+     * 読み取り専用で使う解析結果を返す。同じバイト列 (同一インスタンス) を直前に解析していれば、その結果を再利用する。
+     * <p>
+     * 返された {@link NbtCompound} は他の呼び出しと共有されるため、<b>変更してはならない</b>。
+     * 変更する場合は {@link #readCompressed(byte[])} で新しく解析すること。
+     * また、渡したバイト列を後から書き換えてはならない (シリアライズ結果・DB から読んだデータは書き換えない前提)。
+     */
+    static NbtCompound readShared(byte[] bytes) throws IOException {
+        Object[] last = LAST_PARSED.get();
+        if (last != null && last[0] == bytes) {
+            return (NbtCompound) last[1];
+        }
+        NbtCompound root = readCompressed(bytes);
+        LAST_PARSED.set(new Object[]{bytes, root});
+        return root;
+    }
+
     public static byte[] writeCompressed(NbtCompound root) throws IOException {
         ByteArrayOutputStream raw = new ByteArrayOutputStream();
         try (DataOutputStream out = new DataOutputStream(new GZIPOutputStream(raw))) {
@@ -185,7 +209,7 @@ public final class NbtCodec {
     public static String extractCustomNbt(byte[] itemBytes) {
         if (itemBytes == null || itemBytes.length == 0) return null;
         try {
-            NbtCompound root = readCompressed(itemBytes);
+            NbtCompound root = readShared(itemBytes);
             NbtCompound extracted = new NbtCompound();
 
             // 1.20.5+: components."minecraft:custom_data"
@@ -275,7 +299,7 @@ public final class NbtCodec {
     public static String extractServerId(byte[] itemBytes) {
         if (itemBytes == null || itemBytes.length == 0) return null;
         try {
-            NbtCompound root = readCompressed(itemBytes);
+            NbtCompound root = readShared(itemBytes);
             return extractStringTagFromItem(root, KEY_SERVER_ID);
         } catch (Throwable ignored) {
             return null;
@@ -289,7 +313,7 @@ public final class NbtCodec {
     public static String extractOriginServerId(byte[] itemBytes) {
         if (itemBytes == null || itemBytes.length == 0) return null;
         try {
-            NbtCompound root = readCompressed(itemBytes);
+            NbtCompound root = readShared(itemBytes);
             String origin = extractStringTagFromItem(root, KEY_ORIGIN_SERVER_ID);
             if (origin != null && !origin.isEmpty()) {
                 return origin;
@@ -357,7 +381,10 @@ public final class NbtCodec {
             if (!applyServerIdRecursive(root, trimmedServer, trimmedOrigin, overwrite, targetDataVersion, 0)) {
                 return itemBytes;
             }
-            return writeCompressed(root);
+            byte[] written = writeCompressed(root);
+            // 書き込んだ内容と解析結果は一致するため、続く抽出処理 (予備データ作成等) で再解析しないよう共有する
+            LAST_PARSED.set(new Object[]{written, root});
+            return written;
         } catch (Throwable ignored) {
             return itemBytes;
         }
@@ -475,7 +502,7 @@ public final class NbtCodec {
     public static List<String> extractAllItemIds(byte[] itemBytes) {
         if (itemBytes == null || itemBytes.length == 0) return Collections.emptyList();
         try {
-            NbtCompound root = readCompressed(itemBytes);
+            NbtCompound root = readShared(itemBytes);
             List<String> ids = new ArrayList<>();
             collectItemIdsRecursive(root, ids, 0);
             return ids;
@@ -558,7 +585,7 @@ public final class NbtCodec {
     public static List<AttributeEntry> extractAttributes(byte[] itemBytes) {
         if (itemBytes == null || itemBytes.length == 0) return Collections.emptyList();
         try {
-            NbtCompound root = readCompressed(itemBytes);
+            NbtCompound root = readShared(itemBytes);
             return extractAttributesFromItemCompound(root);
         } catch (Throwable ignored) {
             return Collections.emptyList();

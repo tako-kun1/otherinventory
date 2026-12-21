@@ -1,0 +1,48 @@
+name: Release
+
+# v1.0.7 のようなタグを push すると、ビルドして GitHub Release を作成する
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+
+      - name: Check version
+        id: version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          POM_VERSION="$(mvn -q help:evaluate -Dexpression=project.version -DforceStdout)"
+          if [ "$TAG_VERSION" != "$POM_VERSION" ]; then
+            echo "::error::タグのバージョン ($TAG_VERSION) と pom.xml のバージョン ($POM_VERSION) が一致しません"
+            exit 1
+          fi
+          NAME="$(mvn -q help:evaluate -Dexpression=project.name -DforceStdout)"
+          echo "version=$POM_VERSION" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: mvn -B clean package
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ steps.version.outputs.name }}-${{ steps.version.outputs.version }}
+          body: ${{ steps.version.outputs.name }} ${{ steps.version.outputs.version }} をリリースしました。
+          files: target/${{ steps.version.outputs.name }}-${{ steps.version.outputs.version }}.jar
+          fail_on_unmatched_files: true

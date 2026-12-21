@@ -52,7 +52,7 @@ public final class InventoryListener implements Listener {
         }
 
         // 直前の操作までに配置されたアイテムにサーバー ID が付与されていることを保証する
-        session.tagPlacedItems();
+        session.tagPlacedItems(true);
 
         if (rawSlot >= 0 && rawSlot < top.getSize()) {
             // 上側 (共有インベントリ) のクリック
@@ -258,7 +258,7 @@ public final class InventoryListener implements Listener {
         try {
             Bukkit.getScheduler().runTask(plugin, () -> {
                 if (!session.isClosed()) {
-                    session.tagPlacedItems();
+                    session.tagPlacedItems(true);
                     session.syncReadonlyPages();
                 }
             });

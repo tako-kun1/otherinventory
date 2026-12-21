@@ -161,7 +161,7 @@ public final class PluginSettings {
                 prefix,
                 config.getString("database.jdbc-url", ""),
                 properties,
-                Math.max(1, config.getInt("database.pool.maximum-pool-size", 6)),
+                Math.max(1, config.getInt("database.pool.maximum-pool-size", 3)),
                 Math.max(0, config.getInt("database.pool.minimum-idle", 2)),
                 Math.max(1000L, config.getLong("database.pool.connection-timeout-ms", 10000L)),
                 Math.max(30000L, config.getLong("database.pool.max-lifetime-ms", 1800000L))

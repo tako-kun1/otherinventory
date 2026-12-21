@@ -213,6 +213,22 @@ public final class InventoryRepository {
      */
     public void save(UUID owner, int size, Map<Integer, StoredItem> items, boolean release)
             throws SQLException, LockLostException {
+        save(owner, size, items, release, null);
+    }
+
+    /**
+     * 0 〜 size-1 のスロットの内容を保存する。
+     * <p>
+     * {@code previous} (現在データベースに保存されている内容) が分かっている場合は、
+     * 変更・追加されたスロットのみを書き込み、空になったスロットのみを削除する (差分保存)。
+     * 不明な場合 (null) は範囲内のスロットをすべて置き換える。
+     *
+     * @param previous 現在データベースに保存されている 0 〜 size-1 の内容 (不明な場合は null)
+     * @param release  保存後にロックを解放するか
+     * @throws LockLostException ロックが他サーバーに取得されていた、またはロックが存在しなかった場合 (データは書き込まれない)
+     */
+    public void save(UUID owner, int size, Map<Integer, StoredItem> items, boolean release,
+                     Map<Integer, StoredItem> previous) throws SQLException, LockLostException {
         String uuid = owner.toString();
         try (Connection c = database.getConnection()) {
             c.setAutoCommit(false);
@@ -238,28 +254,10 @@ public final class InventoryRepository {
                     throw new LockLostException(holder);
                 }
 
-                try (PreparedStatement ps = c.prepareStatement(
-                        "DELETE FROM " + itemsTable + " WHERE player_uuid = ? AND slot >= 0 AND slot < ?")) {
-                    ps.setString(1, uuid);
-                    ps.setInt(2, size);
-                    ps.executeUpdate();
-                }
-
-                if (!items.isEmpty()) {
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "INSERT INTO " + itemsTable + " (player_uuid, slot, data_version, item, fallback, updated_at)"
-                                    + " VALUES (?, ?, ?, ?, ?, UNIX_TIMESTAMP())")) {
-                        for (Map.Entry<Integer, StoredItem> entry : items.entrySet()) {
-                            if (entry.getKey() < 0 || entry.getKey() >= size) continue;
-                            ps.setString(1, uuid);
-                            ps.setInt(2, entry.getKey());
-                            ps.setInt(3, entry.getValue().dataVersion());
-                            ps.setBytes(4, entry.getValue().data());
-                            ps.setString(5, entry.getValue().fallback());
-                            ps.addBatch();
-                        }
-                        ps.executeBatch();
-                    }
+                if (previous != null) {
+                    writeDiff(c, uuid, size, items, previous);
+                } else {
+                    writeAll(c, uuid, size, items);
                 }
 
                 try (PreparedStatement ps = c.prepareStatement(release
@@ -279,6 +277,83 @@ public final class InventoryRepository {
                 throw e;
             } finally {
                 c.setAutoCommit(true);
+            }
+        }
+    }
+
+    /**
+     * 範囲内のスロットをすべて削除してから書き込む
+     */
+    private void writeAll(Connection c, String uuid, int size, Map<Integer, StoredItem> items) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                "DELETE FROM " + itemsTable + " WHERE player_uuid = ? AND slot >= 0 AND slot < ?")) {
+            ps.setString(1, uuid);
+            ps.setInt(2, size);
+            ps.executeUpdate();
+        }
+
+        if (!items.isEmpty()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "INSERT INTO " + itemsTable + " (player_uuid, slot, data_version, item, fallback, updated_at)"
+                            + " VALUES (?, ?, ?, ?, ?, UNIX_TIMESTAMP())")) {
+                for (Map.Entry<Integer, StoredItem> entry : items.entrySet()) {
+                    if (entry.getKey() < 0 || entry.getKey() >= size) continue;
+                    ps.setString(1, uuid);
+                    ps.setInt(2, entry.getKey());
+                    ps.setInt(3, entry.getValue().dataVersion());
+                    ps.setBytes(4, entry.getValue().data());
+                    ps.setString(5, entry.getValue().fallback());
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+        }
+    }
+
+    /**
+     * 前回保存した内容との差分のみを書き込む。
+     * 変更・追加は UPSERT とするため、previous が実際の内容とずれていても書き込み漏れは起きない。
+     */
+    private void writeDiff(Connection c, String uuid, int size, Map<Integer, StoredItem> items,
+                           Map<Integer, StoredItem> previous) throws SQLException {
+        List<Integer> removed = new ArrayList<>();
+        for (Integer slot : previous.keySet()) {
+            if (slot >= 0 && slot < size && !items.containsKey(slot)) {
+                removed.add(slot);
+            }
+        }
+        if (!removed.isEmpty()) {
+            try (PreparedStatement ps = c.prepareStatement(
+                    "DELETE FROM " + itemsTable + " WHERE player_uuid = ? AND slot = ?")) {
+                for (Integer slot : removed) {
+                    ps.setString(1, uuid);
+                    ps.setInt(2, slot);
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+        }
+
+        boolean any = false;
+        try (PreparedStatement ps = c.prepareStatement(
+                "INSERT INTO " + itemsTable + " (player_uuid, slot, data_version, item, fallback, updated_at)"
+                        + " VALUES (?, ?, ?, ?, ?, UNIX_TIMESTAMP())"
+                        + " ON DUPLICATE KEY UPDATE data_version = VALUES(data_version), item = VALUES(item),"
+                        + " fallback = VALUES(fallback), updated_at = VALUES(updated_at)")) {
+            for (Map.Entry<Integer, StoredItem> entry : items.entrySet()) {
+                int slot = entry.getKey();
+                if (slot < 0 || slot >= size) continue;
+                if (entry.getValue().equals(previous.get(slot))) continue;
+                ps.setString(1, uuid);
+                ps.setInt(2, slot);
+                ps.setInt(3, entry.getValue().dataVersion());
+                ps.setBytes(4, entry.getValue().data());
+                ps.setString(5, entry.getValue().fallback());
+                ps.addBatch();
+                any = true;
+            }
+            if (any) {
+                ps.executeBatch();
             }
         }
     }
