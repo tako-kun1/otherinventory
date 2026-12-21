@@ -1,0 +1,37 @@
+name: OtherInventory
+version: '${project.version}'
+main: com.necnion8.otherinventory.OtherInventoryPlugin
+api-version: '1.13'
+description: '${project.description}'
+
+commands:
+  otherinventory:
+    description: 共有インベントリを開きます
+    usage: /<command> [open <プレイヤー>|inspect|reload|help]
+    aliases: [ oi ]
+
+permissions:
+  otherinventory.use:
+    description: 自分の共有インベントリを開く
+    default: true
+  otherinventory.editable:
+    description: 自分の共有インベントリを編集する (未付与の場合は閲覧専用)
+    default: true
+  otherinventory.admin.open:
+    description: 他プレイヤーの共有インベントリを開く
+    default: op
+  otherinventory.admin.inspect:
+    description: 手に持っているアイテムの投入サーバーを確認する
+    default: op
+  otherinventory.admin.reload:
+    description: 設定を再読み込みする
+    default: op
+  otherinventory.admin:
+    description: すべての管理者権限
+    default: op
+    children:
+      otherinventory.use: true
+      otherinventory.editable: true
+      otherinventory.admin.open: true
+      otherinventory.admin.inspect: true
+      otherinventory.admin.reload: true
